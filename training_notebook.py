@@ -19,10 +19,13 @@ with app.setup:
     import time
     from pathlib import Path
     from urllib.parse import urlparse
+    from zipfile import ZipFile
 
     import marimo as mo
     import numpy as np
+    import pooch
     import yaml
+    from huggingface_hub import hf_hub_download
 
 
 @app.cell(hide_code=True)
@@ -82,7 +85,9 @@ def _():
             # PyTorch generator model (.pt). Unlike the .onnx voices, it generates in batches
             # on the GPU and blends speakers together for more voice variety.
             "model_url": "https://github.com/rhasspy/piper-sample-generator/releases/download/v2.0.0/en_US-libritts_r-medium.pt",
+            "model_sha256": "e95ee53770bf598c354a6e6dbfc95ccb259aeeb501d35a86be8a767429ab0ff6",
             "metadata_url": "https://raw.githubusercontent.com/rhasspy/piper-sample-generator/v3.2.0/models/en_US-libritts_r-medium.pt.json",
+            "metadata_sha256": "119118e510d0b8a7a0c8649a0668640d6db9b00239e874169d964853a8d15848",
             "samples": 80_000,
         },
         {
@@ -162,11 +167,16 @@ def _(
                 f"{command[0]} failed with exit code {process.returncode}"
             )
 
-    def download(url, path):
-        """Download `url` to `path`. It is saved as <path>.part until the download finishes,
-        so an interrupted download is never mistaken for a complete file."""
-        run(["wget", "-O", f"{path}.part", url])
-        os.replace(f"{path}.part", path)
+    def extract_zip(zip_path, folder):
+        """Extract a zip that holds a single top-level folder to `folder`, which must have
+        that folder's name. It is extracted to <folder>.part and moved once complete, so an
+        interrupted extraction is never mistaken for a complete one."""
+        folder = Path(folder)
+        staging_dir = Path(f"{folder}.part")
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        run(["unzip", "-q", str(zip_path), "-d", str(staging_dir)])
+        os.rename(staging_dir / folder.name, folder)
+        shutil.rmtree(staging_dir)
 
     def generate_clips(voice_model, text, count, output_dir, phonemes=False):
         """Generate `count` clips with one voice model. `text` is a phrase, a list of phrases
@@ -251,19 +261,24 @@ def _(
     def clips_dir(samples_dir, voice_model):
         return os.path.join(samples_dir, voice_model["name"])
 
-    return clips_dir, download, generate_clips, run, trim_clips
+    return clips_dir, extract_zip, generate_clips, run, trim_clips
 
 
 @app.cell
-def _(download, piper_model_dir, voice_models):
-    # Downloads the Piper voice models that aren't in piper_model_dir yet.
-    os.makedirs(piper_model_dir, exist_ok=True)
+def _(piper_model_dir, voice_models):
+    # Downloads the Piper voice models. Files already in piper_model_dir are skipped if they
+    # match their SHA-256, and downloaded again if they don't.
     for _voice_model in voice_models:
         if _voice_model["type"] != "piper":
             continue
-        if not os.path.exists(_voice_model["model_path"]):
-            download(_voice_model["model_url"], _voice_model["model_path"])
-            download(_voice_model["metadata_url"], _voice_model["metadata_path"])
+        for _file in ("model", "metadata"):
+            pooch.retrieve(
+                _voice_model[f"{_file}_url"],
+                known_hash=f"sha256:{_voice_model[f'{_file}_sha256']}",
+                fname=os.path.basename(_voice_model[f"{_file}_path"]),
+                path=piper_model_dir,
+                progressbar=True,
+            )
     return
 
 
@@ -329,173 +344,122 @@ def _(
 
 @app.cell
 def _():
-    # The imports, and the sample rate, for the three augmentation downloads below.
+    # Helpers for the augmentation downloads in the next cell. hub_clips and zip_clips each
+    # yield a source's clips one by one, and only start downloading when the first clip is
+    # read. A clip is a dict with its file name ("path") and its encoded audio ("bytes").
     import datasets
     from scipy.io import wavfile
     from tqdm.notebook import tqdm
 
-    SAMPLE_RATE = 16_000
-    return SAMPLE_RATE, datasets, tqdm, wavfile
+    _audio_feature = datasets.Audio(sampling_rate=16_000)
+
+    def hub_clips(repo, revision, **kwargs):
+        """Clips of a Hugging Face audio dataset, streamed without saving the original."""
+        dataset = datasets.load_dataset(
+            repo, revision=revision, split="train", streaming=True, **kwargs
+        )
+        for row in dataset.decode(False):
+            yield row["audio"]
+
+    def zip_clips(repo, revision, file_name, download_dir):
+        """Clips of a zip of mp3 files in a Hugging Face repo. The zip is kept in
+        `download_dir` and read without extracting it. Streaming it is far too slow."""
+        zip_path = hf_hub_download(
+            repo,
+            file_name,
+            repo_type="dataset",
+            revision=revision,
+            local_dir=download_dir,
+        )
+        with ZipFile(zip_path) as archive:
+            for name in archive.namelist():
+                if name.endswith(".mp3"):
+                    yield {"path": name, "bytes": archive.read(name)}
+
+    def save_wav(clip, output_dir):
+        """Save a clip as a 16 kHz mono 16-bit PCM wav file, keeping its file name."""
+        samples = _audio_feature.decode_example(clip).get_all_samples()
+        data = samples.data.numpy().mean(axis=0)  # average the channels
+        data = (data * 32767).clip(-32768, 32767).astype(np.int16)
+        name = Path(clip["path"]).with_suffix(".wav").name
+        wavfile.write(os.path.join(output_dir, name), samples.sample_rate, data)
+
+    return hub_clips, save_wav, tqdm, zip_clips
 
 
 @app.cell
-def _(SAMPLE_RATE, datasets, tqdm, wavfile):
-    # Downloads audio data for augmentation. This can be slow!
+def _(hub_clips, save_wav, tqdm, zip_clips):
+    # Downloads the audio that the augmenter below mixes into the generated clips, so they
+    # sound like they were recorded in a real room. This can be slow!
     # Borrowed from openWakeWord's automatic_model_training.ipynb, accessed March 4, 2024
 
     # **Important note!** The data downloaded here has a mixture of difference
     # licenses and usage restrictions. As such, any custom models trained with this
     # data should be considered as appropriate for **non-commercial** personal use only.
 
-    SOURCE_URL = "davidscripka/MIT_environmental_impulse_responses"
-    MIT_RIRS_DIR = "data/augmentations/mit_rirs"
-    SPLIT = "train"
-
-    # Skipped if MIT_RIRS_DIR already has files. To force a fresh download, delete the folder.
-    _staging_dir = MIT_RIRS_DIR + ".part"
-
-    if os.path.isdir(MIT_RIRS_DIR) and os.listdir(MIT_RIRS_DIR):
-        print(f"{MIT_RIRS_DIR}: already downloaded, skipping")
-    else:
-        shutil.rmtree(_staging_dir, ignore_errors=True)
-        os.makedirs(_staging_dir)
-        _builder = datasets.load_dataset_builder(SOURCE_URL)
-        assert _builder.info.splits is not None
-        _count = _builder.info.splits[SPLIT].num_examples
-        _dataset = _builder.as_streaming_dataset(split=SPLIT)
-        assert isinstance(_dataset, datasets.IterableDataset)
-        _dataset = _dataset.decode(False)
-        _audio_feature = datasets.Audio(sampling_rate=SAMPLE_RATE)
-
-        # Save clips to 16-bit PCM wav files
-        for _row in tqdm(_dataset, total=_count):
-            _decoder = _audio_feature.decode_example(_row["audio"])
-            _samples = _decoder.get_all_samples()
-            _data = _samples.data.detach().cpu().numpy()
-            _data = (
-                np.mean(_data, axis=tuple(range(_data.ndim - 1)))
-                if _data.ndim > 1
-                else _data
-            )
-            _data = (_data * 32767).clip(-32768, 32767).astype(np.int16)
-            _name = Path(_row["audio"]["path"]).with_suffix(".wav").name
-            _path = os.path.join(_staging_dir, _name)
-            wavfile.write(_path, _samples.sample_rate, _data)
-
-        os.rename(_staging_dir, MIT_RIRS_DIR)
-    return
-
-
-@app.cell
-def _(SAMPLE_RATE, datasets, tqdm, wavfile):
-    # Download noise and background audio
-
-    # Audioset Dataset (https://research.google.com/audioset/dataset/index.html)
-    # Download shards of the balanced training split and convert to 16khz.
-    # Each shard is a ~700 MB Parquet file of 10 s clips. Add more shard names (00 to
-    # 37) to AUDIOSET_SHARDS for more background variety. For full-scale training,
-    # it's recommended to use the entire dataset from
-    # https://huggingface.co/datasets/agkphysics/AudioSet, and
-    # even potentially combine it with other background noise datasets (e.g., FSD50k, Freesound, etc.)
-
-    AUDIOSET_REPO = "agkphysics/AudioSet"
-    AUDIOSET_REVISION = "0c609e8302cf139307f639c57652032af0a88041"
+    # AudioSet comes in shards, each a ~700 MB Parquet file of 10 s clips. Add more shard
+    # names (00 to 37) for more background variety. For full-scale training, it's recommended
+    # to use the entire dataset, and even potentially combine it with other background noise
+    # datasets (e.g., FSD50k, Freesound, etc.)
     AUDIOSET_SHARDS = [f"{i:02d}" for i in range(1, 10)]  # shards 01 to 09
-    AUDIOSET_DIR = "data/augmentations/audioset_16k"
 
-    # Each shard is skipped if its marker file (.done-bal_train-<shard>) is in AUDIOSET_DIR.
-    # The marker is written after the shard's clips are saved, so an interrupted shard is
-    # downloaded again and its clips are overwritten. Adding shard names to AUDIOSET_SHARDS
-    # downloads only the new ones. To force a fresh download of a shard (for example after
-    # changing AUDIOSET_REVISION), delete its marker file.
-    #
-    # A folder filled before this check existed has no markers, so every shard would be
-    # downloaded again. If it is complete, mark its shards as done once with:
-    #   touch data/augmentations/audioset_16k/.done-bal_train-{01..09}
-    os.makedirs(AUDIOSET_DIR, exist_ok=True)
-    _audio_feature = datasets.Audio(sampling_rate=SAMPLE_RATE)
+    # To add a source, add a line here: (output folder, name, clips). If its folder is new,
+    # also add the folder to the augmenter's background_paths below.
+    _sources = [
+        # Room echo: MIT's recordings of how real rooms and other places reverberate (room
+        # impulse responses, RIRs). Used by the augmenter's "RIR" step, through impulse_paths.
+        # https://huggingface.co/datasets/davidscripka/MIT_environmental_impulse_responses
+        (
+            "data/augmentations/mit_rirs",
+            "mit_rirs",
+            hub_clips(
+                "davidscripka/MIT_environmental_impulse_responses",
+                "b824a1ef2821f112fda0b9cb26e4278c62b425bb",
+            ),
+        ),
+        # Background music: songs from the Free Music Archive (a third-party extra small set).
+        # Used by the augmenter's "AddBackgroundNoise" step, through background_paths.
+        # https://github.com/mdeff/fma
+        (
+            "data/augmentations/fma_16k",
+            "fma_xs",
+            zip_clips(
+                "mchl914/fma_xsmall",
+                "bfef24fd1e1334e4631b917c98e0dbc3dd653ab2",
+                "fma_xs.zip",
+                download_dir="data/augmentations/fma",
+            ),
+        ),
+        # Background noise: AudioSet's everyday sounds from YouTube, such as speech, animals,
+        # vehicles and household noise (balanced training split). Used like the music above.
+        # https://research.google.com/audioset/dataset/index.html
+        *(
+            (
+                "data/augmentations/audioset_16k",
+                f"bal_train-{_shard}",
+                hub_clips(
+                    "agkphysics/AudioSet",
+                    "0c609e8302cf139307f639c57652032af0a88041",
+                    data_files={"train": f"data/bal_train/{_shard}.parquet"},
+                ),
+            )
+            for _shard in AUDIOSET_SHARDS
+        ),
+    ]
 
-    # Save clips to 16-bit PCM wav files
-    for _shard in AUDIOSET_SHARDS:
-        _marker = os.path.join(AUDIOSET_DIR, f".done-bal_train-{_shard}")
-        if os.path.exists(_marker):
-            print(f"bal_train/{_shard}: already downloaded, skipping")
+    # Once all of a source's clips are saved, an empty marker file, .done-<name>, is written
+    # to its output folder. A source with a marker is skipped. An interrupted source has no
+    # marker, so it starts over and overwrites its clips. To download a source again (for
+    # example after changing its revision), delete its marker.
+    for _output_dir, _name, _clips in _sources:
+        _marker = Path(_output_dir, f".done-{_name}")
+        if _marker.exists():
+            print(f"{_name}: already downloaded, skipping")
             continue
-        _dataset = datasets.load_dataset(
-            AUDIOSET_REPO,
-            data_files={"train": f"data/bal_train/{_shard}.parquet"},
-            split="train",
-            revision=AUDIOSET_REVISION,
-            streaming=True,
-        )
-        assert isinstance(_dataset, datasets.IterableDataset)
-        _dataset = _dataset.decode(False)
-        for _row in tqdm(_dataset, desc=f"bal_train/{_shard}"):
-            _samples = _audio_feature.decode_example(_row["audio"]).get_all_samples()
-            _data = _samples.data.detach().cpu().numpy()
-            _data = (
-                np.mean(_data, axis=tuple(range(_data.ndim - 1)))
-                if _data.ndim > 1
-                else _data
-            )
-            _data = (_data * 32767).clip(-32768, 32767).astype(np.int16)
-            _name = Path(_row["audio"]["path"]).with_suffix(".wav").name
-            _path = os.path.join(AUDIOSET_DIR, _name)
-            wavfile.write(_path, _samples.sample_rate, _data)
-        Path(_marker).touch()
-    return
-
-
-@app.cell
-def _(SAMPLE_RATE, datasets, download, run, tqdm, wavfile):
-    # Download noise and background audio
-
-    # Free Music Archive dataset
-    # https://github.com/mdeff/fma (Third-party mchl914 extra small set)
-
-    FMA_URL = (
-        "https://huggingface.co/datasets/mchl914/fma_xsmall/resolve/main/fma_xs.zip"
-    )
-    FMA_TEMP_DIR = "data/augmentations/fma"
-    FMA_DIR = "data/augmentations/fma_16k"
-
-    _file_name = Path(urlparse(FMA_URL).path).name
-    _temp_path = os.path.join(FMA_TEMP_DIR, _file_name)
-
-    # Each step is skipped if its result is already on disk:
-    #   - FMA_DIR has files -> skip the download, unzip and conversion
-    #   - zip exists        -> skip the download, only unzip and convert
-    # To force a fresh download, delete FMA_DIR and the zip in FMA_TEMP_DIR.
-    # The zip is saved as .part until the download finishes, and the clips are saved to
-    # FMA_DIR.part and the folder is renamed once all of them are saved, so an
-    # interrupted run is never mistaken for a complete one.
-    _staging_dir = FMA_DIR + ".part"
-
-    if os.path.isdir(FMA_DIR) and os.listdir(FMA_DIR):
-        print(f"{FMA_DIR}: already converted, skipping")
-    else:
-        os.makedirs(FMA_TEMP_DIR, exist_ok=True)
-        if os.path.exists(_temp_path):
-            print(f"{_file_name}: zip already downloaded, skipping download")
-        else:
-            download(FMA_URL, _temp_path)
-        run(["unzip", "-oq", _temp_path, "-d", FMA_TEMP_DIR])
-
-        # Save clips to 16-bit PCM wav files
-        shutil.rmtree(_staging_dir, ignore_errors=True)
-        os.makedirs(_staging_dir)
-        _paths = [str(i) for i in Path(f"{FMA_TEMP_DIR}/fma_small").glob("**/*.mp3")]
-        _dataset = datasets.Dataset.from_dict({"audio": _paths, "path": _paths})
-        _dataset = _dataset.cast_column("audio", datasets.Audio(sampling_rate=16000))
-        for _row in tqdm(_dataset, total=len(_paths)):
-            _data = (
-                (_row["audio"]["array"] * 32767).clip(-32768, 32767).astype(np.int16)
-            )
-            _name = Path(_row["path"]).with_suffix(".wav").name
-            _path = os.path.join(_staging_dir, _name)
-            wavfile.write(_path, SAMPLE_RATE, _data)
-
-        os.rename(_staging_dir, FMA_DIR)
+        os.makedirs(_output_dir, exist_ok=True)
+        for _clip in tqdm(_clips, desc=_name):
+            save_wav(_clip, _output_dir)
+        _marker.touch()
     return
 
 
@@ -629,42 +593,34 @@ def _(SpectrogramGeneration, augmenter, clips):
 
 
 @app.cell
-def _(download, run):
+def _(extract_zip):
     # Downloads pre-generated spectrogram features (made for microWakeWord in
     # particular) for various negative datasets. This can be slow!
     # Each step is skipped if its result is already on disk:
-    #   - extracted folder exists -> skip download and unzip
-    #   - zip exists              -> skip download, only unzip
+    #   - extracted folder has files -> skip download and unzip
+    #   - zip matches the repo's     -> skip download, only unzip
     # To force a fresh download, delete the folder and its zip in NEGATIVE_DATASETS_DIR.
 
+    NEGATIVE_DATASETS_REPO = "kahrendt/microwakeword"
+    NEGATIVE_DATASETS_REVISION = "0da95f94302ca2f4aae3b18fc6560fa6d2bba3d1"
     NEGATIVE_DATASETS_DIR = "data/negative_datasets"
-    os.makedirs(NEGATIVE_DATASETS_DIR, exist_ok=True)
-    ROOT_URL = "https://huggingface.co/datasets/kahrendt/microwakeword/resolve/main/"
-    FILE_NAMES = [
-        "dinner_party.zip",
-        "dinner_party_eval.zip",
-        "no_speech.zip",
-        "speech.zip",
-    ]
-    for _file_name in FILE_NAMES:
-        _link = ROOT_URL + _file_name
-        _zip_path = f"{NEGATIVE_DATASETS_DIR}/{_file_name}"
-        # Each zip contains a single top-level folder named after the zip
-        _extracted_dir = os.path.join(
-            NEGATIVE_DATASETS_DIR, os.path.splitext(_file_name)[0]
-        )
+    NEGATIVE_DATASETS = ["dinner_party", "dinner_party_eval", "no_speech", "speech"]
 
+    for _name in NEGATIVE_DATASETS:
+        # Each zip contains a single top-level folder named after the zip
+        _extracted_dir = os.path.join(NEGATIVE_DATASETS_DIR, _name)
         if os.path.isdir(_extracted_dir) and os.listdir(_extracted_dir):
-            print(f"{_file_name}: already extracted to {_extracted_dir}, skipping")
+            print(f"{_name}: already extracted to {_extracted_dir}, skipping")
             continue
 
-        if os.path.exists(_zip_path):
-            print(f"{_file_name}: zip already downloaded, skipping download")
-        else:
-            # Download to a temporary name so an interrupted download is never mistaken for a complete zip
-            download(_link, _zip_path)
-
-        run(["unzip", "-q", _zip_path, "-d", NEGATIVE_DATASETS_DIR])
+        _zip_path = hf_hub_download(
+            NEGATIVE_DATASETS_REPO,
+            f"{_name}.zip",
+            repo_type="dataset",
+            revision=NEGATIVE_DATASETS_REVISION,
+            local_dir=NEGATIVE_DATASETS_DIR,
+        )
+        extract_zip(_zip_path, _extracted_dir)
     return
 
 

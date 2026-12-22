@@ -19,6 +19,9 @@ dependencies = [
     "audio-metadata",
     "pymicro-features>=2.0",
     "microwakeword",
+    # Used directly by the training notebook's downloads.
+    "huggingface-hub>=0.35.3",
+    "pooch>=1.8.2",
 ]
 
 [dependency-groups]

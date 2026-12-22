@@ -2414,9 +2414,11 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "audio-metadata" },
+    { name = "huggingface-hub" },
     { name = "ipywidgets" },
     { name = "microwakeword" },
     { name = "piper-phonemize-cross" },
+    { name = "pooch" },
     { name = "pymicro-features" },
     { name = "tensorboard" },
     { name = "tensorflow" },
@@ -2437,9 +2439,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "audio-metadata", git = "https://github.com/whatsnowplaying/audio-metadata?rev=d4ebb238e6a401bb1a5aaaac60c9e2b3cb30929f" },
+    { name = "huggingface-hub", specifier = ">=0.35.3" },
     { name = "ipywidgets", specifier = ">=8.1.7" },
     { name = "microwakeword", editable = "libs/microWakeWord" },
     { name = "piper-phonemize-cross", specifier = "==1.2.1" },
+    { name = "pooch", specifier = ">=1.8.2" },
     { name = "pymicro-features", specifier = ">=2.0" },
     { name = "tensorboard" },
     { name = "tensorflow", specifier = "~=2.21.0" },
