@@ -1032,8 +1032,8 @@ def _(config, run):
     # Training from scratch needs an empty train_dir (the script refuses to start
     # otherwise), so a folder left by an earlier run with the same RUN_NAME is deleted
     # first. Give the run a new RUN_NAME in the config cell to keep the old one, or set
-    # RESTORE_CHECKPOINT = True to resume from it. A folder written to in the last 15 minutes
-    # is never deleted, because a training run may still be using it.
+    # RESTORE_CHECKPOINT = True to resume from it. Nothing checks whether a training run is
+    # still using the folder, so make sure none is before running this cell.
     if TRAIN and not RESTORE_CHECKPOINT:
         _train_dir = Path(config["train_dir"]).resolve()
         if _train_dir.exists():
